@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      // Relaxed for development: allow unverified emails
+      return isSignedIn();
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- User Schema Validation ---
+    function isValidUser(data) {
+      let fields = ['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'lastLogin', 'role'];
+      return data.keys().hasAll(['uid', 'email']) 
+        && data.uid is string && data.uid.size() <= 128
+        && data.email is string && data.email.size() <= 256
+        && (!('displayName' in data) || data.displayName == null || data.displayName is string)
+        && (!('photoURL' in data) || data.photoURL == null || data.photoURL is string)
+        && (!('createdAt' in data) || data.createdAt == request.time)
+        && (!('lastLogin' in data) || data.lastLogin == request.time)
+        && (!('role' in data) || (data.role is string && (data.role == 'user' || data.role == 'admin')));
+    }
+
+    // --- Project Schema Validation ---
+    function isValidProject(data) {
+      let fields = ['id', 'userId', 'title', 'description', 'field', 'difficulty', 'estimatedCost', 'userInputtedName', 'blueprint', 'createdAt', 'updatedAt'];
+      return data.keys().hasAll(['id', 'userId', 'title'])
+        && data.keys().hasOnly(fields)
+        && isValidId(data.id)
+        && data.userId is string && data.userId.size() <= 128
+        && data.title is string && data.title.size() <= 200
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && (!('field' in data) || (data.field is string && data.field.size() <= 100))
+        && (!('difficulty' in data) || (data.difficulty is string && data.difficulty.size() <= 50))
+        && (!('estimatedCost' in data) || (data.estimatedCost is string && data.estimatedCost.size() <= 100))
+        && (!('userInputtedName' in data) || (data.userInputtedName is string && data.userInputtedName.size() <= 100))
+        && (!('blueprint' in data) || isValidBlueprint(data.blueprint))
+        && (!('createdAt' in data) || data.createdAt == request.time)
+        && (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function isValidBlueprint(bp) {
+      let bpFields = ['plan', 'code', 'bom', 'research', 'circuit', 'components', 'modelDescription'];
+      return bp is map
+        && bp.keys().hasOnly(bpFields)
+        && (!('plan' in bp) || (bp.plan is string && bp.plan.size() <= 10000))
+        && (!('code' in bp) || (bp.code is string && bp.code.size() <= 10000))
+        && (!('bom' in bp) || (bp.bom is list && bp.bom.size() <= 100))
+        && (!('research' in bp) || bp.research is map)
+        && (!('circuit' in bp) || bp.circuit is map)
+        && (!('components' in bp) || (bp.components is list && bp.components.size() <= 100))
+        && (!('modelDescription' in bp) || (bp.modelDescription is string && bp.modelDescription.size() <= 2000));
+    }
+
+    // --- Collections ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn() && request.auth.uid == userId && isValidUser(incoming());
+      allow update: if isSignedIn() && request.auth.uid == userId && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && (incoming().role == existing().role || (existing().role == 'user' && incoming().role == 'user')); // Prevent role escalation
+    }
+
+    match /projects/{projectId} {
+      // Security Pillar 3 & 8: Validate ID and enforce ownership on list/get
+      allow get: if isSignedIn() && isValidId(projectId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerified() && isValidId(projectId) && isValidProject(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().id == projectId
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isVerified() && isValidId(projectId) && isValidProject(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isSignedIn() && isValidId(projectId) && existing().userId == request.auth.uid;
+    }
+  }
+}
